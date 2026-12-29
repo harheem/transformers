@@ -224,11 +224,21 @@ class Qwen3_5TextModelTest(CausalLMModelTest, UnittestCompatMixin):
         prompt = ids_tensor((1, prefill_len), config.vocab_size).to(torch_device)
         next_token = ids_tensor((1, 1), config.vocab_size).to(torch_device)
 
+        # Both forwards could agree even if the GDN layers silently discarded the cache (#51543).
+        def check_linear_cache(cache, expected_length):
+            for i, layer_type in enumerate(config.layer_types):
+                if layer_type == "linear_attention":
+                    assert cache.layers[i].conv_states[0] is not None
+                    assert cache.layers[i].recurrent_states[0] is not None
+                    assert cache.get_seq_length(i) == expected_length
+
         # Reference: prefill, then forward the next token alone with the populated cache.
         cache_single = DynamicCache(config=config)
         with torch.no_grad():
             model(input_ids=prompt, cache=cache_single, use_cache=True)
+            check_linear_cache(cache_single, prefill_len)
             single_out = model(input_ids=next_token, cache=cache_single, use_cache=True)
+            check_linear_cache(cache_single, prefill_len + 1)
         ref_first = single_out.last_hidden_state[:, 0, :]
 
         # Under test: prefill, then forward [next_token, *distractors] in one call. The first
@@ -239,6 +249,7 @@ class Qwen3_5TextModelTest(CausalLMModelTest, UnittestCompatMixin):
         with torch.no_grad():
             model(input_ids=prompt, cache=cache_multi, use_cache=True)
             multi_out = model(input_ids=multi_input, cache=cache_multi, use_cache=True)
+            check_linear_cache(cache_multi, prefill_len + multi_input.shape[1])
         under_test_first = multi_out.last_hidden_state[:, 0, :]
 
         torch.testing.assert_close(under_test_first, ref_first, rtol=1e-4, atol=1e-4)
